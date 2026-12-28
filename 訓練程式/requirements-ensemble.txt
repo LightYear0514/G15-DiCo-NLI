@@ -1,0 +1,5 @@
+-r G15/M15_DeBERTa_v3_NLI/requirements.txt
+-r G15/M10_SBERT_XGBoost/requirements.txt
+nltk
+scipy
+python-docx

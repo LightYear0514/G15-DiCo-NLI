@@ -1,0 +1,9 @@
+pandas==2.2.3
+scikit-learn==1.8.0
+matplotlib==3.10.8
+numpy==2.3.5
+torch>=2.6,<3
+transformers==4.57.3
+safetensors>=0.4.3
+sentencepiece>=0.2.0,<1
+packaging>=23

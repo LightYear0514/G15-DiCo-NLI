@@ -1,0 +1,897 @@
+"""M14 – DeBERTa-v3-base Fine-tuning（DiCo-NLI Track 1 English）"""
+# 路徑物件，方便跨平台操作檔案與資料夾。
+from pathlib import Path
+# 產生超參數候選值的笛卡兒積。
+from itertools import product
+# 解析命令列參數。
+import argparse
+# 讀寫 JSON 格式的實驗設定與結果。
+import json
+# 提供高精度計時功能。
+import time
+# 匯入 Python 亂數模組，用於固定訓練的亂數種子。
+import random
+# 匯入數學函式，供 warmup 步數向上取整使用。
+import math
+# 匯入垃圾回收模組，供每組實驗結束後清理資源。
+import gc
+# 提供張量運算及 GPU 推論功能。
+import torch
+# 匯入 Transformers 套件，以便記錄套件版本。
+import transformers
+# 匯入分詞器、序列分類模型、動態補齊工具與學習率排程器。
+from transformers import AutoTokenizer, AutoModelForSequenceClassification, DataCollatorWithPadding, get_linear_schedule_with_warmup
+# 匯入批次資料載入器。
+from torch.utils.data import DataLoader
+
+# 匯入 Matplotlib 繪圖套件。
+import matplotlib
+# 使用非互動式繪圖後端，直接輸出圖片。
+matplotlib.use("Agg")
+# 提供繪圖功能。
+import matplotlib.pyplot as plt
+# 建立自訂色階。
+from matplotlib.colors import LinearSegmentedColormap
+# 提供陣列與數值運算。
+import numpy as np
+# 提供表格與 CSV 資料處理。
+import pandas as pd
+# 使用分層且分組的資料切分工具。
+from sklearn.model_selection import StratifiedGroupKFold
+# 匯入分類正確率、F1、分類報告、混淆矩陣及對數損失指標。
+from sklearn.metrics import accuracy_score, f1_score, classification_report, confusion_matrix, log_loss
+
+# 取得目前程式所在資料夾的絕對路徑。
+ROOT = Path(__file__).resolve().parent
+# 指定輸入資料位置。
+DATA = ROOT / "data"
+# 指定實驗輸出位置。
+OUT = ROOT / "outputs"
+# 指定圖表輸出位置。
+FIG = OUT / "figures"
+# 指定表格輸出位置。
+TABLE = OUT / "tables"
+# 指定模型輸出位置。
+MODELS = OUT / "models"
+# 固定亂數種子以提高可重現性。
+SEED = 42
+# 只使用兩個文字欄位作為輸入。
+TEXT = ["text1", "text2"]
+# 建立排序後的四種分類標籤。
+LABELS = sorted(["EQUIVALENCE", "FORWARD_ENTAILMENT", "BACKWARD_ENTAILMENT", "NEGATIVE_OTHER"])
+# 設定圖表使用的簡短標籤名稱。
+SHORT = {"BACKWARD_ENTAILMENT":"Backward", "EQUIVALENCE":"Equivalence",
+         "FORWARD_ENTAILMENT":"Forward", "NEGATIVE_OTHER":"Other"}
+# 定義交換前提與假設後的對應標籤，不包含 NEGATIVE_OTHER。
+REV = {"EQUIVALENCE":"EQUIVALENCE", "FORWARD_ENTAILMENT":"BACKWARD_ENTAILMENT",
+       "BACKWARD_ENTAILMENT":"FORWARD_ENTAILMENT"}
+# 設定圖表配色。
+BG, BLUE, GREEN, BROWN, INK = "#F5EFE2", "#567787", "#658574", "#B78352", "#3D352C"
+
+# DeBERTa-v3-base 預訓練模型，固定 Hugging Face revision，完整微調所有層。
+# 指定英文 DeBERTa-v3-base 預訓練模型。
+MODEL_ID="microsoft/deberta-v3-base"
+# 鎖定預訓練模型的版本識別碼。
+MODEL_REVISION="8ccc9b6f36199bec6961081d44eb72fb3f7353f3"
+# 定義學習率與批次大小的搜尋網格，預設共有六組。
+GRID={"learning_rate":[2e-5,3e-5,5e-5],"batch_size":[8,16]}
+# 設定第一組探查實驗的參數。
+BASE=dict(learning_rate=2e-5,batch_size=16)
+# 預設每組微調八個 epoch。
+MAX_EPOCHS=8
+# 設定兩段文字共同編碼後的最大 token 長度。
+MAX_LENGTH=128
+# 設定 PyTorch CPU 運算執行緒數。
+THREADS=4
+# 設定 AdamW 權重衰減係數。
+WEIGHT_DECAY=0.01
+# 前 10% 更新步數用於學習率暖身，實際步數向上取整。
+WARMUP_RATIO=0.1
+# 設定梯度整體範數裁剪上限。
+GRAD_CLIP=1.0
+# 設定微調完成的模型及分詞器儲存目錄。
+MODEL_DIR=MODELS/"m14_deberta_v3_base"
+# 將標籤清單轉為陣列，方便依索引還原文字標籤。
+LABEL_ARRAY = np.array(LABELS)
+# 建立文字標籤到整數類別 ID 的對照表。
+LABEL_TO_ID = {name:i for i,name in enumerate(LABELS)}
+# 統一圖表外觀。
+plt.rcParams.update({
+    # 設定畫布、座標區及輸出圖片背景。
+    "figure.facecolor":BG, "axes.facecolor":BG, "savefig.facecolor":BG,
+    # 設定文字與座標刻度顏色。
+    "text.color":INK, "axes.labelcolor":INK, "xtick.color":INK, "ytick.color":INK,
+    # 設定邊框顏色並隱藏上方及右方邊框。
+    "axes.edgecolor":"#C9BDA9", "axes.spines.top":False, "axes.spines.right":False,
+    # 設定字體大小與標題粗細。
+    "font.size":11, "axes.titleweight":"bold",
+})
+
+
+# 依資料切分與檔案類型讀取官方 CSV。
+def read_data(split, kind="participant_labeled"):
+    # 組合官方資料檔名。
+    stem = f"dico_nli_{split}_track1_{kind}"
+    # 尋找原名或帶有 (1) 後綴的檔案。
+    file = next((p for p in [DATA/f"{stem}.csv", DATA/f"{stem}(1).csv"] if p.exists()), None)
+    # 若兩種檔名皆不存在，回報錯誤。
+    if file is None:
+        raise FileNotFoundError(f"請將 {stem}.csv 放在 {DATA}")
+    # 以字串讀取所有欄位，保留空字串。
+    df = pd.read_csv(file, dtype=str, keep_default_na=False)
+    # 檢查樣本 ID 是否缺失、空白或重複。
+    if "instance_id" not in df or df.instance_id.eq("").any() or df.instance_id.duplicated().any():
+        raise ValueError(f"instance_id 缺失或重複：{file}")
+    # 回傳資料表。
+    return df
+
+
+# 依照使用者要求決定運算裝置。
+def choose_device(requested):
+    if requested=="auto":
+        # 自動模式優先使用可用的 CUDA GPU。
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    # 若指定 CUDA 但無可用 GPU，停止執行。
+    if requested.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError("要求 CUDA 但目前 PyTorch 未偵測到可用 GPU；改用 --device cpu")
+    # 回傳指定的裝置名稱。
+    return requested
+
+
+# 固定各亂數來源的種子，以提高實驗可重現性。
+def set_seed():
+    # 固定 Python 亂數種子。
+    random.seed(SEED)
+    # 固定 NumPy 亂數種子。
+    np.random.seed(SEED)
+    # 固定 PyTorch 亂數種子。
+    torch.manual_seed(SEED)
+    # 檢查是否有可用 CUDA 裝置。
+    if torch.cuda.is_available():
+        # 固定所有 CUDA 裝置的亂數種子。
+        torch.cuda.manual_seed_all(SEED)
+
+
+# 將每筆前提與假設共同轉為 DeBERTa-v3 輸入。
+def tokenize_pairs(df,tokenizer,max_length,labeled=True):
+    # DeBERTa-v3 共同編碼兩段文字：[CLS] text1 [SEP] text2 [SEP]。
+    # 不使用 pair_id、instance_id 或 reference 作為模型輸入。
+    # 保留原始順序；padding 延後至每個 batch，以降低計算成本。
+    # 一次傳入兩個文字欄位，保留文字對的順序。
+    encoded=tokenizer(df.text1.tolist(),df.text2.tolist(),
+                      # 優先截斷較長的序列，並暫不補齊至固定長度。
+                      truncation="longest_first",max_length=max_length,padding=False,
+                      # 不回傳 token type IDs，維持此模型的原始輸入設定。
+                      return_token_type_ids=False)
+    # 將欄位式編碼結果轉為逐筆樣本字典。
+    items=[{key:values[i] for key,values in encoded.items()} for i in range(len(df))]
+    # 只有有標籤的資料才加入訓練標籤。
+    if labeled:
+        # 逐筆對應樣本與原始文字標籤。
+        for item,label in zip(items,df.label):
+            # 將文字類別轉為整數類別 ID。
+            item["labels"]=LABEL_TO_ID[label]
+    # 回傳可交給 DataLoader 的樣本清單。
+    return items
+
+
+# 建立批次載入器，控制洗牌與動態 padding。
+def loader(items,tokenizer,batch_size,shuffle=False):
+    # 建立固定種子的 PyTorch 亂數產生器。
+    rng=torch.Generator().manual_seed(SEED)
+    # 依指定批次大小與洗牌設定建立資料載入器。
+    return DataLoader(items,batch_size=batch_size,shuffle=shuffle,
+                      # 每個批次動態補齊至該批次最長序列，輸出 PyTorch 張量。
+                      collate_fn=DataCollatorWithPadding(tokenizer=tokenizer,return_tensors="pt"),
+                      # 使用主程序載入資料，並指定亂數產生器。
+                      num_workers=0,generator=rng)
+
+
+# 重新初始化 DeBERTa-v3、AdamW 與線性學習率排程器。
+def initialize(cfg,device,steps_per_epoch,horizon):
+    # 每個 trial / 最後重訓皆重新載入同一 pretrained checkpoint。
+    # 官方固定 revision 只提供 pytorch_model.bin；使用 PyTorch >=2.6 的 weights_only loader。
+    # 預訓練 head 不沿用；四分類 head 由固定 seed 初始化。最後保存 safetensors。
+    # 匯入版本比較工具，避免直接以字串比較版本號。
+    from packaging.version import Version
+    # 去除 PyTorch 版本的本機建置後綴，檢查是否至少為 2.6.0。
+    if Version(torch.__version__.split("+")[0])<Version("2.6.0"):
+        # 版本不符合原程式的載入要求時停止，提示更新 PyTorch。
+        raise RuntimeError("官方 DeBERTa-v3-base 的 .bin 權重需 PyTorch >= 2.6；請更新 PyTorch（CUDA 版依 GPU 環境安裝）。")
+    # 在載入模型前重新固定亂數種子。
+    set_seed()
+    # 載入預訓練 DeBERTa-v3 並建立四分類輸出頭。
+    model=AutoModelForSequenceClassification.from_pretrained(
+        MODEL_ID,revision=MODEL_REVISION,num_labels=len(LABELS),
+        # 建立整數 ID 到文字標籤的映射。
+        id2label={i:label for i,label in enumerate(LABELS)},
+        # 依原設定載入 .bin 權重，啟用 weights_only，轉為 float32 並移至指定裝置。
+        label2id=LABEL_TO_ID,trust_remote_code=False,use_safetensors=False,weights_only=True).float().to(device)
+    # LayerNorm 與 bias 不衰減；其他參數使用 AdamW weight decay。
+    # 分別收集需要與不需要權重衰減的參數。
+    decay,no_decay=[],[]
+    # 遍歷模型的具名參數。
+    for name,param in model.named_parameters():
+        # 僅處理允許梯度更新的參數。
+        if param.requires_grad:
+            # 將 bias 與 LayerNorm 參數歸入不衰減組，其餘歸入衰減組。
+            (no_decay if name.endswith(".bias") or "LayerNorm." in name else decay).append(param)
+    # 建立 AdamW 最佳化器，為不同參數組指定衰減設定。
+    optimizer=torch.optim.AdamW(
+        [{"params":decay,"weight_decay":WEIGHT_DECAY},
+         {"params":no_decay,"weight_decay":0.0}],lr=cfg["learning_rate"])
+    # 以排程規劃的 epoch 數乘每輪批次數，計算總更新步數。
+    steps=horizon*steps_per_epoch
+    # 建立先線性暖身、再線性降低學習率的排程器。
+    scheduler=get_linear_schedule_with_warmup(optimizer,
+                   num_warmup_steps=math.ceil(steps*WARMUP_RATIO),num_training_steps=steps)
+    # 回傳模型、最佳化器及學習率排程器。
+    return model,optimizer,scheduler
+
+
+# 執行一個完整的 DeBERTa-v3 微調 epoch。
+def train_epoch(model,optimizer,scheduler,batches,device):
+    # 切換至訓練模式，啟用訓練時的 Dropout。
+    model.train()
+    # 逐批次處理訓練資料。
+    for batch in batches:
+        # 將所有批次張量移至指定運算裝置。
+        batch={k:v.to(device) for k,v in batch.items()}
+        # 清除上一批次的梯度，避免非預期累積。
+        optimizer.zero_grad(set_to_none=True)
+        # 前向傳播並取得模型依標籤計算的分類損失。
+        loss=model(**batch).loss
+        # 檢查損失是否為有限數值。
+        if not torch.isfinite(loss):
+            # 若損失出現 NaN 或 Inf，停止訓練並回報錯誤。
+            raise RuntimeError("Non-finite DeBERTa-v3 training loss")
+        # 反向傳播計算模型參數梯度。
+        loss.backward()
+        # 裁剪梯度整體範數，限制過大的梯度更新。
+        torch.nn.utils.clip_grad_norm_(model.parameters(),GRAD_CLIP)
+        # 由 AdamW 更新模型參數。
+        optimizer.step()
+        # 每次參數更新後推進一次學習率排程。
+        scheduler.step()
+
+
+# 使用推論模式停用梯度追蹤，減少評估成本。
+@torch.inference_mode()
+# 分批取得四個類別的預測機率。
+def probabilities(model,batches,device):
+    # 切換為評估模式，關閉 Dropout。
+    model.eval()
+    # 準備收集各批次的預測機率。
+    parts=[]
+    # 逐批次進行推論。
+    for batch in batches:
+        # 排除標籤欄位，僅將模型輸入移至指定裝置。
+        inputs={k:v.to(device) for k,v in batch.items() if k!="labels"}
+        # 前向傳播取得四分類的原始 logits。
+        logits=model(**inputs).logits
+        # 將 logits 轉為 float32 後做 softmax，再移回 CPU 轉為 NumPy。
+        parts.append(logits.float().softmax(dim=-1).cpu().numpy())
+    # 依樣本順序合併所有批次機率，轉為 float64。
+    prob=np.concatenate(parts,axis=0).astype(np.float64)
+    # 確認所有預測機率均為有限數值。
+    if not np.isfinite(prob).all():
+        # 若機率出現 NaN 或 Inf，停止並回報錯誤。
+        raise RuntimeError("Non-finite DeBERTa-v3 probabilities")
+    # 再次按列正規化，使每筆類別機率總和為一。
+    return prob/prob.sum(axis=1,keepdims=True)
+
+
+# 將每筆樣本最大機率所在欄位轉回原始文字類別。
+def decode(prob):
+    return LABEL_ARRAY[np.argmax(prob, axis=1)]
+
+
+# 依驗證損失及訓練損失的變化判斷過擬合警訊，並非提前停止。
+def detect_overfit(history, delta=0.01, consecutive=2):
+    # 連續 2 個 epoch 的驗證 loss 超過先前最低值 + delta，
+    # 同時訓練 loss 比該最低點的訓練 loss 更低，記錄第一個 epoch 警訊。
+    # 初始化歷史最低驗證損失、對應訓練損失及連續警訊次數。
+    best_loss, train_at_best, streak = float("inf"),float("inf"),0
+    # 依序檢查每輪訓練紀錄。
+    for row in history:
+        # 驗證損失創新低時更新基準並清除連續警訊。
+        if row["val_log_loss"] < best_loss:
+            best_loss,train_at_best,streak=row["val_log_loss"],row["train_log_loss"],0
+        # 驗證損失惡化且訓練損失下降時累積警訊。
+        elif row["val_log_loss"]>best_loss+delta and row["train_log_loss"]<train_at_best:
+            streak+=1
+            # 達到連續次數門檻時回傳這段警訊的起始輪數。
+            if streak>=consecutive:
+                # 回傳連續警訊首次出現的 epoch。
+                return row["epoch"]-consecutive+1
+        else:
+            # 條件不連續成立時重新計數。
+            streak=0
+    return None
+
+
+# 統一計算分類結果與預測機率的評估指標。
+def metrics(y, pred, prob):
+    # 回傳人工特徵字典，以下各鍵對應一個數值欄位。
+    return {
+        # 計算正確分類樣本比例。
+        "accuracy": float(accuracy_score(y, pred)),
+        # 依各類別樣本數加權平均 F1。
+        "weighted_f1": float(f1_score(y, pred, average="weighted", zero_division=0)),
+        # 計算各類別等權重的平均 F1。
+        "macro_f1": float(f1_score(y, pred, average="macro", zero_division=0)),
+        # 依真實類別的預測機率計算多類別對數損失。
+        "log_loss": float(log_loss(y, prob, labels=LABELS)),
+    }
+
+
+# 計算本地實作的方向一致性指標。
+def directional(reference, ids, pred):
+    # 只在模型評估階段使用 reverse_pair_id，絕不加入文字特徵。
+    # 將 ID 轉為串列以方便對齊。
+    ids = list(ids)
+    # 檢查預測數量及 ID 唯一性。
+    if len(ids) != len(pred) or len(set(ids)) != len(ids):
+        raise ValueError("ID 數量錯誤")
+    # 依指定 ID 順序取得真實標籤。
+    gold = reference.set_index("instance_id").loc[ids]
+    # 建立 ID 到預測標籤的對照表。
+    p = dict(zip(ids, pred))
+    # 初始化已處理配對集合與結果串列。
+    seen, rows = set(), []
+    # 逐筆檢查真實標籤及反向配對。
+    for i, row in gold.iterrows():
+        # 排除未定義反向對應的類別。
+        if row.label not in REV:
+            continue
+        # 取得反向樣本 ID。
+        j = row.reverse_pair_id
+        # 檢查反向樣本存在、非自身且雙向標籤符合規則。
+        if (j not in gold.index or j == i or
+            gold.loc[j, "reverse_pair_id"] != i or gold.loc[j, "label"] != REV[row.label]):
+            raise ValueError(f"可逆配對缺失或不一致：{i}")
+        # 使用無順序集合識別同一配對。
+        key = frozenset((i, j))
+        # 已計算過的配對不再重複計分。
+        if key in seen:
+            continue
+        seen.add(key)
+        # 取得兩個方向的預測標籤。
+        a, b = p[i], p[j]
+        # 保存配對資訊、預測與一致性結果；soft 檢查預測方向對應，hard 要求兩側均正確。
+        rows.append({"instance_id":i, "reverse_pair_id":j,
+                     "gold":row.label, "prediction":a, "reverse_prediction":b,
+                     # SoftCons：兩個預測符合可逆標籤對應。
+                     "soft":int(a in REV and REV[a] == b),
+                     # HardCons：兩個方向的預測皆符合真實標籤。
+                     "hard":int(a == row.label and b == gold.loc[j, "label"])})
+    # 若無有效配對則停止計分。
+    if not rows:
+        raise ValueError("無可逆配對")
+    # 將逐對結果轉為表格。
+    detail = pd.DataFrame(rows)
+    # 回傳兩種一致性平均值、配對數及明細。
+    return {"soft_cons":float(detail.soft.mean()), "hard_cons":float(detail.hard.mean()),
+            "reversible_pairs":len(detail)}, detail
+
+
+# 核對參考檔與參賽者資料的真實標籤。
+def check_reference(df, ref):
+    # 依樣本 ID 對齊參考標籤。
+    aligned = ref.set_index("instance_id").loc[df.instance_id, "label"].to_numpy()
+    # 比較對齊後的標籤陣列。
+    if not np.array_equal(aligned, df.label.to_numpy()):
+        raise ValueError("reference 與 participant 標籤不吻合")
+
+
+# 將圖表輸出至指定資料夾。
+def save_fig(fig, name):
+    # 設定解析度、背景與邊界。
+    fig.savefig(FIG/name, dpi=220, bbox_inches="tight", facecolor=BG, pad_inches=.2)
+    plt.close(fig)
+
+
+# 繪製每輪訓練、驗證及方向一致性歷史。
+def plot_history(history, checkpoints, best_epoch, warning_epoch, prefix, title):
+    # 將每輪損失與檢查點紀錄轉為表格。
+    h=pd.DataFrame(history)
+    c=pd.DataFrame(checkpoints)
+    # 損失使用每輪紀錄，F1 及正確率使用檢查點紀錄。
+    for metric, label, data in [("log_loss","Multiclass Log Loss",h),
+                                ("weighted_f1","Weighted F1",c),
+                                ("accuracy","Accuracy",c)]:
+        # 建立排名圖。
+        fig,ax=plt.subplots(figsize=(9,5))
+        # 繪製訓練集的指標曲線。
+        ax.plot(data["epoch"],data[f"train_{metric}"],color=BLUE,lw=2,label="Train")
+        # 繪製內部驗證集的指標曲線。
+        ax.plot(data["epoch"],data[f"val_{metric}"],color=BROWN,lw=2,label="Internal validation")
+        # 用虛線標示依選模規則挑出的最佳 epoch。
+        ax.axvline(best_epoch,color=GREEN,linestyle="--",label=f"Selected F1 epoch={best_epoch}")
+        # 若偵測到過擬合警訊，標示相關區間。
+        if warning_epoch is not None:
+            # 以半透明區域標示警訊開始至訓練結束。
+            ax.axvspan(warning_epoch,h["epoch"].max(),color=BROWN,alpha=.10,
+                       label=f"Overfit warning={warning_epoch}")
+        # 設定橫軸為 epoch 並加入指標名稱。
+        ax.set(xlabel="Epoch",ylabel=label,title=f"{title} | {label}")
+        # 分類分數限制在適合 0 至 1 的顯示範圍。
+        if metric!="log_loss":
+            ax.set_ylim(0,1.05)
+        # 加上淡色格線。
+        ax.grid(alpha=.2)
+        # 顯示圖例。
+        ax.legend(facecolor=BG)
+        save_fig(fig,f"{prefix}_{metric}.png")
+    # 建立方向一致性曲線圖。
+    fig,ax=plt.subplots(figsize=(9,5))
+    # 繪製驗證集 SoftCons。
+    ax.plot(c["epoch"],c.val_soft_cons,color=BLUE,label="Validation SoftCons")
+    # 繪製驗證集 HardCons。
+    ax.plot(c["epoch"],c.val_hard_cons,color=BROWN,label="Validation HardCons")
+    # 標示選定的最佳 epoch。
+    ax.axvline(best_epoch,color=GREEN,linestyle="--",label=f"Selected epoch={best_epoch}")
+    # 設定一致性圖的標題及座標軸範圍。
+    ax.set(xlabel="Epoch",ylabel="Consistency",title=title+" | Directional Consistency",ylim=(0,1.05))
+    ax.grid(alpha=.2)
+    ax.legend(facecolor=BG)
+    # 儲存方向一致性圖。
+    save_fig(fig,f"{prefix}_consistency.png")
+    # 另外繪製訓練與驗證 Weighted F1 的差距。
+    fig,ax=plt.subplots(figsize=(9,4.5))
+    # 計算並繪製訓練與驗證 Weighted F1 的差距。
+    ax.plot(c["epoch"],c.train_weighted_f1-c.val_weighted_f1,color=BROWN)
+    # 標記最佳 epoch。
+    ax.axvline(best_epoch,color=GREEN,linestyle="--")
+    # 設定泛化差距圖的座標軸及標題。
+    ax.set(xlabel="Epoch",ylabel="Train F1 − Validation F1",
+           title=title+" | Generalization Gap")
+    # 加上淡色格線。
+    ax.grid(alpha=.2)
+    save_fig(fig,f"{prefix}_gap.png")
+
+
+# 主訓練流程：資料切分、DeBERTa-v3 微調搜尋、完整重訓及評估。
+def train(epochs=MAX_EPOCHS,threads=THREADS,device="auto",batch_sizes=(8,16),max_length=MAX_LENGTH):
+    # 限制 PyTorch CPU 執行緒數。
+    torch.set_num_threads(threads)
+    # 選擇使用 CPU 或 CUDA 裝置。
+    device=choose_device(device)
+    # 輸出目前裝置及最大序列長度。
+    print(f"Device: {device}; max_length={max_length}",flush=True)
+    # 依序建立各個輸出目錄。
+    for folder in (OUT, FIG, TABLE, MODELS):
+        folder.mkdir(parents=True, exist_ok=True)
+    # 讀取完整官方訓練資料。
+    tr_full = read_data("train")
+    # 讀取官方開發資料。
+    dev = read_data("dev")
+    # 讀取訓練集參考配對資料。
+    train_ref = read_data("train", "reference")
+    # 讀取開發集參考配對資料。
+    dev_ref = read_data("dev", "reference")
+    # 檢查兩個資料集的欄位及標籤。
+    for df in (tr_full, dev):
+        # 確認文字、群組 ID 與標籤欄位存在。
+        if not set(TEXT+["pair_id","label"]).issubset(df.columns):
+            raise ValueError("缺少必要欄位")
+        # 確認標籤合法且群組 ID 不為空。
+        if not df.label.isin(LABELS).all() or df.pair_id.eq("").any():
+            raise ValueError("未知標籤或缺少 pair_id")
+    # 確認官方訓練與開發資料的配對不重疊。
+    if set(tr_full.pair_id) & set(dev.pair_id):
+        raise ValueError("train/dev 配對重疊")
+    # 驗證訓練資料的參考標籤。
+    check_reference(tr_full, train_ref)
+    # 與 M01 相同的單折、約 80/20 分組切分。
+    # 建立五折分層分組切分器。
+    splitter = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=SEED)
+    # 只取得第一折索引，並非完整五折交叉驗證。
+    ti, vi = next(splitter.split(tr_full[TEXT], tr_full.label, groups=tr_full.pair_id))
+    # 建立內部訓練及驗證資料表。
+    tr, val = tr_full.iloc[ti].copy(), tr_full.iloc[vi].copy()
+    # 檢查兩者是否有配對洩漏。
+    if set(tr.pair_id) & set(val.pair_id):
+        raise ValueError("內部切分有配對洩漏")
+    # 確保兩個子集合都含四個類別。
+    if set(tr.label) != set(LABELS) or set(val.label) != set(LABELS):
+        raise ValueError("內部切分缺類別")
+    # 保存內部切分的樣本 ID 及用途。
+    pd.concat([tr[["instance_id"]].assign(split="train"),
+               val[["instance_id"]].assign(split="validation")]).to_csv(
+        TABLE/"internal_split.csv", index=False)
+    # 顯示三個資料集的樣本數。
+    print(f"Internal train: {len(tr)}, internal validation: {len(val)}, official dev: {len(dev)}")
+
+    # 固定 tokenizer，僅 tokenize 官方 train；官方 dev 不參與搜尋。
+    # 載入固定版本的 DeBERTa-v3 分詞器。
+    tokenizer=AutoTokenizer.from_pretrained(MODEL_ID,revision=MODEL_REVISION,
+                                           # 關閉 fast tokenizer，使用原程式指定的慢速分詞器。
+                                           trust_remote_code=False,use_fast=False)
+    # 將全部官方訓練文字對轉為 token 序列。
+    full_items=tokenize_pairs(tr_full,tokenizer,max_length)
+    # 依內部訓練索引選取編碼後的樣本。
+    train_items=[full_items[i] for i in ti]
+    # 依內部驗證索引選取編碼後的樣本。
+    val_items=[full_items[i] for i in vi]
+    results=[]
+    all_histories,all_checkpoints=[],[]
+
+    # 執行單組超參數實驗並回傳每輪評估結果。
+    def evaluate_config(cfg,trial):
+        # 記錄實驗開始時間。
+        start=time.perf_counter()
+        # 取出本組設定的批次大小。
+        bs=cfg["batch_size"]
+        # 建立會洗牌的訓練批次。
+        train_batches=loader(train_items,tokenizer,bs,shuffle=True)
+        # 建立不洗牌的訓練評估批次，保持預測順序。
+        train_eval=loader(train_items,tokenizer,bs)
+        # 建立不洗牌的驗證評估批次。
+        val_eval=loader(val_items,tokenizer,bs)
+        # 依批次數與完整搜尋輪數初始化模型及排程器。
+        model,optimizer,scheduler=initialize(cfg,device,len(train_batches),epochs)
+        # 準備記錄各 epoch 的評估指標。
+        history=[]
+        # 輸出目前實驗編號與參數。
+        print(f"Trial {trial:02d}: {cfg}",flush=True)
+        # 完整執行指定的微調輪數，不因過擬合警訊提前停止。
+        for epoch in range(1,epochs+1):
+            # 完成一輪 DeBERTa-v3 微調。
+            train_epoch(model,optimizer,scheduler,train_batches,device)
+            # 計算內部訓練集的預測機率。
+            tr_prob=probabilities(model,train_eval,device)
+            # 計算內部驗證集的預測機率。
+            val_prob=probabilities(model,val_eval,device)
+            # 將機率最大的類別 ID 還原為文字標籤。
+            tp,vp=decode(tr_prob),decode(val_prob)
+            # 計算訓練與驗證的分類指標及損失。
+            a,b=metrics(tr.label,tp,tr_prob),metrics(val.label,vp,val_prob)
+            # 計算內部驗證集的方向一致性。
+            con,_=directional(train_ref,val.instance_id,vp)
+            # 記錄目前 epoch 的訓練、驗證與一致性指標。
+            history.append(dict(epoch=epoch,**{f"train_{k}":v for k,v in a.items()},
+                                **{f"val_{k}":v for k,v in b.items()},
+                                **{f"val_{k}":v for k,v in con.items()}))
+            # 顯示本輪損失與驗證 Weighted F1。
+            print(f"  Epoch {epoch:02d}/{epochs} Train loss={a['log_loss']:.4f} "
+                  f"Val loss={b['log_loss']:.4f} Val F1={b['weighted_f1']:.4f}",flush=True)
+            # 每輪立即將目前實驗歷史寫入 CSV。
+            pd.DataFrame(history).to_csv(TABLE/f"trial_{trial:02d}_history.csv",index=False)
+        # 依驗證 Weighted F1、一致性、較低損失及較早輪數選擇最佳 epoch。
+        best=max(history,key=lambda r:(r["val_weighted_f1"],r["val_hard_cons"],
+                 r["val_soft_cons"],-r["val_log_loss"],-r["epoch"]))
+        # 整理本組設定、最佳輪數、過擬合警訊及耗時。
+        row=dict(trial=trial,**cfg,epochs_run=epochs,best_epoch=best["epoch"],
+                 min_val_loss_epoch=min(history,key=lambda r:r["val_log_loss"])["epoch"],
+                 overfit_warning_epoch=detect_overfit(history),
+                 fit_eval_seconds=time.perf_counter()-start,
+                 **{k:v for k,v in best.items() if k!="epoch"})
+        # 計算最佳輪數的訓練與驗證 Weighted F1 差距。
+        row["f1_gap"]=row["train_weighted_f1"]-row["val_weighted_f1"]
+        # 移除模型、最佳化器及排程器的區域參照。
+        del model,optimizer,scheduler
+        # 執行 Python 垃圾回收。
+        gc.collect()
+        # 僅在 CUDA 裝置下執行 GPU 快取清理。
+        if device.startswith("cuda"):
+            # 釋放 PyTorch 未使用的 CUDA 快取記憶體。
+            torch.cuda.empty_cache()
+        # 回傳本組摘要與逐輪紀錄；每輪均為評估檢查點。
+        return row,history,history
+
+    # 初始觀察組包含於網格，不重複訓練。
+    # 以命令列批次大小覆蓋搜尋網格，並去除重複值。
+    search_grid=dict(GRID,batch_size=list(dict.fromkeys(batch_sizes)))
+    # 優先以批次大小 16 作為探查設定，否則採第一個指定值。
+    base=dict(BASE,batch_size=16 if 16 in batch_sizes else batch_sizes[0])
+    # 取得實際搜尋網格的參數名稱。
+    keys=list(search_grid)
+    # 定義用於去除重複設定的鍵值。
+    def key(cfg):
+        return tuple(cfg[k] for k in keys)
+    # 以笛卡兒積產生全部參數組合。
+    grid=[dict(zip(keys,values)) for values in product(*(search_grid[k] for k in keys))]
+    # 建立執行順序清單及已出現設定集合。
+    ordered,seen=[],set()
+    for cfg in [base]+grid:
+        # 只加入尚未出現的設定。
+        if key(cfg) not in seen:
+            # 標記設定已加入。
+            seen.add(key(cfg))
+            # 將設定加入實驗順序。
+            ordered.append(cfg)
+    # 顯示不重複的參數組合數與每組訓練 epoch 數。
+    print(f"Unique configurations: {len(ordered)}, epochs each: {epochs}")
+    # 逐組訓練及評估。
+    for i,cfg in enumerate(ordered,start=1):
+        # 取得本組評估摘要、每輪歷史及檢查點。
+        row,history,checkpoints=evaluate_config(cfg,i)
+        # 加入搜尋結果。
+        results.append(row)
+        # 加上試驗編號後保存每輪歷史。
+        all_histories.extend(dict(trial=i,**r) for r in history)
+        # 加上試驗編號後保存檢查點資料。
+        all_checkpoints.extend(dict(trial=i,**r) for r in checkpoints)
+        # 每組完成立即保存，中斷時仍能讀取既有紀錄。
+        # 輸出截至目前的所有試驗摘要。
+        pd.DataFrame(results).to_csv(TABLE/"search_results.csv",index=False)
+        # 儲存各組完整 epoch 歷史。
+        pd.DataFrame(all_histories).to_csv(TABLE/"all_epoch_history.csv",index=False)
+        # 儲存每輪評估檢查點。
+        pd.DataFrame(all_checkpoints).to_csv(TABLE/"epoch_checkpoints.csv",index=False)
+        # 第一組為初始觀察模型，額外儲存其詳細紀錄與圖表。
+        if i==1:
+            pd.DataFrame(history).to_csv(TABLE/"probe_history.csv",index=False)
+            pd.DataFrame(checkpoints).to_csv(TABLE/"probe_checkpoints.csv",index=False)
+            # 輸出初始觀察組的 JSON 摘要。
+            (OUT/"probe_summary.json").write_text(json.dumps(row,indent=2),encoding="utf-8")
+            plot_history(history,checkpoints,row["best_epoch"],row["overfit_warning_epoch"],
+                         "01_probe","M14 | Initial Model")
+
+    # 將所有試驗摘要轉成資料表。
+    df=pd.DataFrame(results)
+    # 依驗證 F1、一致性、損失、最佳 epoch 及試驗編號排序。
+    ranked=df.sort_values(["val_weighted_f1","val_hard_cons","val_soft_cons",
+                           "val_log_loss","best_epoch","trial"],
+                          ascending=[False,False,False,True,True,True])
+    # 保存排序後的完整搜尋結果。
+    ranked.to_csv(TABLE/"search_results_ranked.csv",index=False)
+    # 取出排名第一的試驗編號。
+    best_id=int(ranked.iloc[0].trial)
+    # 從原始結果清單取得最佳試驗的完整紀錄。
+    winner=next(row for row in results if row["trial"]==best_id)
+    # 只擷取模型需要的超參數。
+    cfg={k:winner[k] for k in keys}
+    # 取出最佳組合的選定訓練 epoch 數。
+    best_epoch=winner["best_epoch"]
+    # 將最佳設定寫入 JSON。
+    (OUT/"best_config.json").write_text(json.dumps(winner,indent=2),encoding="utf-8")
+    # 篩選最佳試驗的完整歷史與檢查點並繪圖。
+    plot_history([r for r in all_histories if r["trial"]==best_id],
+                 [r for r in all_checkpoints if r["trial"]==best_id],
+                 best_epoch,winner["overfit_warning_epoch"],"02_best_trial","M14 | Best Configuration")
+    # 取得前十名結果並反轉順序，方便水平長條圖展示。
+    top=ranked.head(10).iloc[::-1]
+    # 建立排名圖。
+    fig,ax=plt.subplots(figsize=(9,5))
+    # 繪製前十名驗證 F1 的水平長條圖。
+    bars=ax.barh([f"Trial {i}" for i in top.trial],top.val_weighted_f1,color=GREEN)
+    # 在長條旁標註四位小數的分數。
+    ax.bar_label(bars,fmt="%.4f",padding=4)
+    # 設定橫軸範圍及圖表標題。
+    ax.set(xlim=(0,1.12),xlabel="Internal validation Weighted F1",
+           title=f"M14 | Top {len(top)} Configurations")
+    # 保存前十名圖表。
+    save_fig(fig,"03_top10_parameters.png")
+
+    # 最終重新載入同一 DeBERTa-v3，使用全部官方 train。
+    # LR schedule 仍以搜尋時的 epochs 為 horizon，
+    # 保留相同相對 epoch 的學習率型態，於 best_epoch 停止。
+    # 取得最佳設定的批次大小。
+    bs=cfg["batch_size"]
+    # 以全部官方訓練資料建立可洗牌的批次。
+    full_batches=loader(full_items,tokenizer,bs,shuffle=True)
+    # 重新載入預訓練模型，排程仍以搜尋時的完整 epoch 上限規劃。
+    model,optimizer,scheduler=initialize(cfg,device,len(full_batches),epochs)
+    # 只訓練至選出的最佳 epoch。
+    for epoch in range(1,best_epoch+1):
+        # 執行一輪完整資料微調並更新學習率。
+        train_epoch(model,optimizer,scheduler,full_batches,device)
+        # 顯示最終重訓進度。
+        print(f"Final refit: epoch {epoch}/{best_epoch}",flush=True)
+    # 以 safetensors 格式保存微調後的模型。
+    model.save_pretrained(MODEL_DIR,safe_serialization=True)
+    # 保存對應的分詞器與詞彙設定。
+    tokenizer.save_pretrained(MODEL_DIR)
+    # 保存模型版本、標籤、超參數與最大序列長度等實驗資訊。
+    (MODEL_DIR/"experiment.json").write_text(json.dumps({
+        "model_id":MODEL_ID,"revision":MODEL_REVISION,"labels":LABELS,
+        "config":cfg,"best_epoch":best_epoch,"schedule_horizon":epochs,
+        "max_length":max_length},indent=2),encoding="utf-8")
+    # 選定並重訓模型後，才對官方 dev 進行分詞。
+    dev_items=tokenize_pairs(dev,tokenizer,max_length)
+    # 使用不洗牌的批次取得完整訓練集的預測機率。
+    train_prob=probabilities(model,loader(full_items,tokenizer,bs),device)
+    # 取得官方 dev 的預測機率。
+    prob=probabilities(model,loader(dev_items,tokenizer,bs),device)
+    # 將兩組機率轉為預測文字標籤。
+    tp,pred=decode(train_prob),decode(prob)
+
+    # 核對開發集參考標籤。
+    check_reference(dev,dev_ref)
+    # 計算兩個集合的分類評估指標。
+    a,b=metrics(tr_full.label,tp,train_prob),metrics(dev.label,pred,prob)
+    # 分別評估兩個資料集的方向一致性。
+    for df0,pr,ref,sco,name in [(tr_full,tp,train_ref,a,"train"),(dev,pred,dev_ref,b,"dev")]:
+        # 取得一致性指標及逐對明細。
+        d,detail=directional(ref,df0.instance_id,pr)
+        # 將一致性指標加入分類結果。
+        sco.update(d)
+        # 保存每個集合的配對明細。
+        detail.to_csv(TABLE/f"{name}_consistency.csv",index=False)
+    # 彙整 DeBERTa-v3 模型版本、實驗設定與最終評估指標。
+    summary={"model":"M14_DeBERTa_v3_Base","seed":SEED,
+             "encoder":MODEL_ID,"revision":MODEL_REVISION,"max_length":max_length,
+             "schedule_horizon":epochs,"batch_sizes":list(batch_sizes),"requested_device":device,
+             "transformers_version":transformers.__version__,"torch_version":str(torch.__version__),
+             "best_config":winner,"train":a,"official_dev":b,
+             # 註明一致性分數為本地實作，並非官方評分器。
+             "score_note":"Local SoftCons/HardCons, not official scorer",
+             "probability_note":"DeBERTa-v3 softmax probabilities; calibration not guaranteed"}
+    # 保存完整 JSON 評估摘要。
+    (OUT/"metrics.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+    # 保存訓練及開發集指標比較表。
+    pd.DataFrame({"train":a,"official_dev":b}).to_csv(TABLE/"final_metrics.csv")
+
+    # 建立包含 ID 與預測標籤的提交資料。
+    submission=pd.DataFrame({"instance_id":dev.instance_id,"label":pred})
+    # 讀取官方提交模板。
+    template=read_data("dev","submission_template")
+    # 檢查模板與預測 ID 是否一致。
+    if set(template.instance_id)!=set(submission.instance_id):
+        raise ValueError("提交模板 ID 不一致")
+    # 依模板 ID 順序合併預測並輸出提交檔。
+    template[["instance_id"]].merge(submission,on="instance_id",validate="one_to_one").to_csv(
+        OUT/"dev_submission.csv",index=False)
+    # 複製開發集文字、ID 與真實標籤。
+    detail=dev[["instance_id",*TEXT,"label"]].copy()
+    # 加入預測標籤欄位。
+    detail["prediction"]=pred
+    # 標記是否預測正確。
+    detail["correct"]=detail.label.eq(detail.prediction)
+    # 依類別順序加入各類別的預測機率欄位。
+    for i,name in enumerate(LABELS):
+        detail[f"prob_{name}"]=prob[:,i]
+    # 輸出全部開發集預測明細。
+    detail.to_csv(TABLE/"dev_predictions.csv",index=False)
+    # 另外保存分類錯誤的樣本。
+    detail[~detail.correct].to_csv(TABLE/"dev_errors.csv",index=False)
+    # 計算每類 Precision、Recall、F1 與樣本數等報告。
+    report=pd.DataFrame(classification_report(dev.label,pred,labels=LABELS,
+                         output_dict=True,zero_division=0)).T
+    # 保存分類報告。
+    report.to_csv(TABLE/"classification_report.csv")
+    # 建立四分類混淆矩陣。
+    cm=confusion_matrix(dev.label,pred,labels=LABELS)
+    # 保存混淆矩陣的原始計數。
+    pd.DataFrame(cm,index=LABELS,columns=LABELS).to_csv(TABLE/"confusion_matrix.csv")
+    # 建立混淆矩陣圖。
+    fig,ax=plt.subplots(figsize=(7,6))
+    # 使用自訂色階繪製混淆矩陣。
+    im=ax.imshow(cm,cmap=LinearSegmentedColormap.from_list("beige",[BG,GREEN,"#243E45"]))
+    # 逐列遍歷真實類別。
+    for i in range(len(LABELS)):
+        # 逐欄遍歷預測類別。
+        for j in range(len(LABELS)):
+            # 在格子中央標出樣本數，依背景深淺調整文字顏色。
+            ax.text(j,i,str(cm[i,j]),ha="center",va="center",
+                    color="white" if cm[i,j]>cm.max()*.55 else INK)
+    # 設定橫軸類別名稱及旋轉角度。
+    ax.set_xticks(range(4),[SHORT[x] for x in LABELS],rotation=20,ha="right")
+    # 設定縱軸類別名稱。
+    ax.set_yticks(range(4),[SHORT[x] for x in LABELS])
+    ax.set(xlabel="Predicted",ylabel="Gold",title="M14 | Development Confusion Matrix")
+    # 加入色階說明。
+    fig.colorbar(im,ax=ax,shrink=.8)
+    # 保存混淆矩陣圖。
+    save_fig(fig,"04_confusion_matrix.png")
+
+    # 選定最終比較的五種指標。
+    ks=["accuracy","weighted_f1","macro_f1","soft_cons","hard_cons"]
+    # 建立各指標的橫軸位置。
+    x=np.arange(len(ks))
+    # 建立最終指標比較圖。
+    fig,ax=plt.subplots(figsize=(10,5))
+    # 分別繪製訓練與官方開發集長條。
+    for shift,score,color,label in [(-.19,a,BLUE,"Train"),(.19,b,BROWN,"Official dev")]:
+        # 以不同位移並列兩個集合的分數。
+        bars=ax.bar(x+shift,[score[k] for k in ks],.36,color=color,label=label)
+        # 以百分比標註各長條。
+        ax.bar_label(bars,labels=[f"{score[k]:.1%}" for k in ks],padding=3)
+    # 設定指標名稱。
+    ax.set_xticks(x,["Accuracy","Weighted F1","Macro F1","SoftCons","HardCons"])
+    # 預留上方空間以容納數值標籤。
+    ax.set_ylim(0,1.15)
+    ax.set_title("M14 | Final Metrics",pad=34)
+    # 將圖例置於圖表上方。
+    ax.legend(loc="lower center",bbox_to_anchor=(.5,1.01),ncol=2,frameon=False)
+    # 保存最終指標比較圖。
+    save_fig(fig,"05_final_metrics.png")
+
+    # 建立排名圖。
+    fig,ax=plt.subplots(figsize=(9,5))
+    # 建立四個類別的橫軸位置。
+    x=np.arange(4)
+    # 分別繪製 Precision、Recall 及 F1。
+    for shift,col,color in [(-.25,"precision",GREEN),(0,"recall",BLUE),(.25,"f1-score",BROWN)]:
+        # 從分類報告依標籤順序取出指標。
+        vals=report.loc[LABELS,col].to_numpy()
+        # 以不同位置並排各項指標。
+        bars=ax.bar(x+shift,vals,.23,color=color,label=col)
+        # 標示兩位小數的數值。
+        ax.bar_label(bars,fmt="%.2f",fontsize=9,padding=3)
+    # 設定各類別簡稱。
+    ax.set_xticks(x,[SHORT[x] for x in LABELS])
+    # 設定縱軸顯示範圍。
+    ax.set_ylim(0,1.14)
+    ax.set_title("M14 | Per-Class Development Metrics",pad=34)
+    # 將三項指標的圖例排列於上方。
+    ax.legend(loc="lower center",bbox_to_anchor=(.5,1.01),ncol=3,frameon=False)
+    # 保存各類別效能圖。
+    save_fig(fig,"06_class_performance.png")
+    # 印出完整評估摘要。
+    print(json.dumps(summary,indent=2))
+    # 顯示輸出目錄。
+    print(f"Outputs: {OUT}")
+
+
+# 載入已保存的 DeBERTa-v3 模型，對外部測試資料進行預測。
+def predict(path,destination,device="auto",batch_size=8):
+    # 讀取測試 CSV，保留文字欄位與空字串。
+    df=pd.read_csv(path,dtype=str,keep_default_na=False)
+    # 檢查必要欄位以及 ID 是否唯一且非空。
+    if not set(["instance_id",*TEXT]).issubset(df.columns) or df.instance_id.duplicated().any() or df.instance_id.eq("").any():
+        raise ValueError("測試 CSV 需唯一且非空的 instance_id、text1、text2")
+    # 選擇推論裝置。
+    device=choose_device(device)
+    # 讀取訓練時保存的實驗設定。
+    meta=json.loads((MODEL_DIR/"experiment.json").read_text(encoding="utf-8"))
+    # 檢查模型識別碼、固定版本與標籤是否符合目前程式。
+    if meta["model_id"]!=MODEL_ID or meta["revision"]!=MODEL_REVISION or meta["labels"]!=LABELS:
+        raise ValueError("模型設定與目前程式不一致")
+    # 從本機載入慢速分詞器，禁止遠端程式碼並避免重新下載。
+    tokenizer=AutoTokenizer.from_pretrained(MODEL_DIR,local_files_only=True,trust_remote_code=False,use_fast=False)
+    # 從本機載入微調完成的四分類模型。
+    model=AutoModelForSequenceClassification.from_pretrained(MODEL_DIR,local_files_only=True,
+                trust_remote_code=False,use_safetensors=True).to(device)
+    # 檢查模型的類別 ID 映射是否與目前標籤順序一致。
+    if model.config.id2label!={i:label for i,label in enumerate(LABELS)}:
+        raise ValueError("模型標籤映射不一致")
+    # 依訓練時的最大長度編碼測試文字對，不加入標籤。
+    items=tokenize_pairs(df,tokenizer,meta["max_length"],labeled=False)
+    # 分批推論並將最大機率類別轉成文字標籤。
+    pred=decode(probabilities(model,loader(items,tokenizer,batch_size),device))
+    # 建立預測結果的輸出目錄。
+    destination.parent.mkdir(parents=True,exist_ok=True)
+    # 將樣本 ID 與預測標籤輸出為 CSV。
+    pd.DataFrame({"instance_id":df.instance_id,"label":pred}).to_csv(destination,index=False)
+
+
+# 直接執行本檔時才解析命令列並啟動流程。
+if __name__=="__main__":
+    # 建立命令列參數解析器。
+    parser=argparse.ArgumentParser()
+    # 指定測試資料路徑，提供此參數時進入預測模式。
+    parser.add_argument("--predict",type=Path)
+    # 指定預測結果輸出位置。
+    parser.add_argument("--output",type=Path,default=OUT/"test_submission.csv")
+    # 設定每組微調實驗的 epoch 上限。
+    parser.add_argument("--epochs",type=int,default=MAX_EPOCHS)
+    # 設定 CPU 運算執行緒數。
+    parser.add_argument("--threads",type=int,default=THREADS)
+    # 指定 CPU、CUDA 或自動選擇裝置。
+    parser.add_argument("--device",default="auto",help="auto, cpu, cuda, cuda:0")
+    # 允許從命令列指定一個或多個搜尋用批次大小。
+    parser.add_argument("--batch-sizes",type=int,nargs="+",default=GRID["batch_size"])
+    # 設定文字對的最大 token 長度。
+    parser.add_argument("--max-length",type=int,default=MAX_LENGTH)
+    # 設定測試推論時的批次大小。
+    parser.add_argument("--predict-batch-size",type=int,default=8)
+    # 解析使用者輸入的命令列參數。
+    args=parser.parse_args()
+    # 檢查訓練輪數、執行緒數及批次大小皆為正值。
+    if args.epochs<1 or args.threads<1 or args.predict_batch_size<1 or any(b<1 for b in args.batch_sizes):
+        parser.error("epochs, threads and batch sizes must be positive")
+    # 限制最大序列長度於原程式指定的 8 至 512 範圍。
+    if not 8<=args.max_length<=512:
+        parser.error("--max-length must be between 8 and 512")
+    # 套用命令列指定的 CPU 執行緒數。
+    torch.set_num_threads(args.threads)
+    # 根據是否提供預測路徑決定執行模式。
+    if args.predict:
+        # 若提供測試檔路徑，執行預測流程。
+        predict(args.predict,args.output,args.device,args.predict_batch_size)
+    else:
+        # 未指定測試檔時，執行完整訓練流程。
+        train(args.epochs,args.threads,args.device,args.batch_sizes,args.max_length)
