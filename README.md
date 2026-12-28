@@ -2,6 +2,10 @@
 
 SemEval 2027 Task 2 短語推論與方向一致性。輸入有順序的兩段短語，預測正向蘊涵、反向蘊涵、語意等價或其他關係。以 Weighted F1 評估分類，SoftCons 檢查兩個方向是否相容，HardCons 要求兩題都答對。
 
+## 實驗版本與執行規格
+
+[實驗規格說明](docs/EXPERIMENTS.md) 列出硬體與套件版本、模型權重、資料切分、訓練參數及重跑順序。[完整設定與分數 JSON](docs/experiment-configs.json) 收錄各版本和消融結果。
+
 ## 程式位置
 
 | 目錄 | 內容 |
